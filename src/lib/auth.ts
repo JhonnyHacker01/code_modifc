@@ -24,33 +24,20 @@ export function getOrCreateAnonymousId(): string {
 }
 
 export async function signUp(email: string, password: string, fullName: string) {
-  const { data: authData, error: authError } = await supabase.auth.signUp({
+  // manda full_name para que el trigger lo copie a public.users
+  const { data, error } = await supabase.auth.signUp({
     email,
     password,
+    options: { data: { full_name: fullName } },
   });
-
-  if (authError) throw authError;
-  if (!authData.user) throw new Error('No user returned from signup');
-
-  const { error: profileError } = await supabase
-    .from('users')
-    .insert({
-      id: authData.user.id,
-      email,
-      full_name: fullName,
-    });
-
-  if (profileError) throw profileError;
-
-  return authData;
+  if (error) throw error;
+  return data;
 }
 
-export async function signIn(email: string, password: string) {
-  const { data, error } = await supabase.auth.signInWithPassword({
-    email,
-    password,
-  });
 
+
+export async function signIn(email: string, password: string) {
+  const { data, error } = await supabase.auth.signInWithPassword({ email, password });
   if (error) throw error;
   return data;
 }
@@ -63,4 +50,8 @@ export async function signOut() {
 export async function getCurrentUser() {
   const { data: { user } } = await supabase.auth.getUser();
   return user;
+}
+export async function getSession() {
+  const { data } = await supabase.auth.getSession();
+  return data.session;
 }

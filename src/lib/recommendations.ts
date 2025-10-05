@@ -1,84 +1,66 @@
-import { supabase, CropType, Recommendation } from './supabase';
+// src/lib/recommendations.ts
+import { supabase } from './supabase';
+import type { CropType, Recommendation } from './supabase';
+import { getCachedWeather, formatWeatherMessage } from './weather';
 
-export interface SatelliteData {
-  soil_moisture: number;
-  temperature: number;
-  precipitation: number;
-}
-
-export async function simulateSatelliteData(
-  latitude: number,
-  longitude: number
-): Promise<SatelliteData> {
-  await new Promise(resolve => setTimeout(resolve, 800));
-
-  const baseTemp = 22 + (Math.random() - 0.5) * 10;
-  const baseMoisture = 60 + (Math.random() - 0.5) * 30;
-  const basePrecipitation = 50 + Math.random() * 100;
-
-  return {
-    soil_moisture: Math.max(20, Math.min(100, baseMoisture)),
-    temperature: Math.max(10, Math.min(35, baseTemp)),
-    precipitation: Math.max(0, Math.min(200, basePrecipitation)),
-  };
-}
-
-export function calculateFeasibility(
-  cropType: CropType,
-  satelliteData: SatelliteData
-): { score: number; level: 'green' | 'yellow' | 'red'; text: string } {
-  const conditions = cropType.optimal_conditions;
-  let score = 100;
-  const issues: string[] = [];
-
-  if (conditions.min_temp && satelliteData.temperature < conditions.min_temp) {
-    const diff = conditions.min_temp - satelliteData.temperature;
-    score -= Math.min(30, diff * 3);
-    issues.push(`temperatura baja (${satelliteData.temperature.toFixed(1)}°C)`);
-  }
-
-  if (conditions.max_temp && satelliteData.temperature > conditions.max_temp) {
-    const diff = satelliteData.temperature - conditions.max_temp;
-    score -= Math.min(30, diff * 3);
-    issues.push(`temperatura alta (${satelliteData.temperature.toFixed(1)}°C)`);
-  }
-
-  if (conditions.min_moisture && satelliteData.soil_moisture < conditions.min_moisture) {
-    const diff = conditions.min_moisture - satelliteData.soil_moisture;
-    score -= Math.min(40, diff * 0.8);
-    issues.push(`humedad insuficiente (${satelliteData.soil_moisture.toFixed(0)}%)`);
-  }
-
-  score = Math.round(Math.max(0, Math.min(100, score)));
-
-  let level: 'green' | 'yellow' | 'red';
-  let text: string;
-
-  if (score >= 70) {
-    level = 'green';
-    text = `Excelentes condiciones para sembrar ${cropType.name}. El suelo tiene ${satelliteData.soil_moisture.toFixed(0)}% de humedad y la temperatura es óptima a ${satelliteData.temperature.toFixed(1)}°C. Es un buen momento para iniciar la siembra.`;
-  } else if (score >= 40) {
-    level = 'yellow';
-    text = `Condiciones moderadas para ${cropType.name}. Se detectaron: ${issues.join(', ')}. Se recomienda esperar unos días o tomar medidas correctivas antes de sembrar.`;
-  } else {
-    level = 'red';
-    text = `Condiciones desfavorables para ${cropType.name}. Problemas detectados: ${issues.join(', ')}. No se recomienda sembrar en este momento.`;
-  }
-
-  return { score, level, text };
-}
-
+// 1) getCropTypes debe devolver CropType[] (con created_at, etc.)
 export async function getCropTypes(): Promise<CropType[]> {
   const { data, error } = await supabase
     .from('crop_types')
     .select('*')
-    .order('name');
+    .order('name', { ascending: true });
 
   if (error) throw error;
-  return data || [];
+  return (data ?? []) as CropType[];
 }
 
-export async function createRecommendation(params: {
+// 2) Simulación: tipos explícitos
+type SatelliteData = {
+  temperature: number;
+  humidity: number;
+  soilMoisture: number;
+  precipitation?: number | null;
+};
+
+export async function simulateSatelliteData(lat: number, lon: number): Promise<SatelliteData> {
+  const seed = Math.abs(Math.sin(lat * 37.7 + lon * 17.3));
+  const rand = (min: number, max: number, k: number) => min + (max - min) * ((seed + k) % 1);
+
+  return {
+    temperature: Number(rand(14, 30, 0.13).toFixed(1)),
+    humidity: Number(rand(40, 85, 0.29).toFixed(1)),
+    soilMoisture: Number(rand(25, 75, 0.47).toFixed(1)),
+    precipitation: Number(rand(0, 15, 0.61).toFixed(1)),
+  };
+}
+
+// 3) Factibilidad: recibe CropType real
+export function calculateFeasibility(crop: CropType, sat: SatelliteData) {
+  const minT = crop.optimal_conditions?.min_temp ?? 15;
+  const maxT = crop.optimal_conditions?.max_temp ?? 30;
+  const idealSoil = crop.optimal_conditions?.ideal_moisture ?? 50;
+
+  let score = 100;
+  if (sat.temperature < minT || sat.temperature > maxT) score -= 30;
+  if (Math.abs(sat.soilMoisture - idealSoil) > 20) score -= 20;
+  if (sat.humidity < 35 || sat.humidity > 90) score -= 15;
+  if ((sat.precipitation ?? 0) > 20) score -= 10;
+  if (score < 0) score = 0;
+
+  let level: 'green' | 'yellow' | 'red' = 'green';
+  if (score < 70) level = 'yellow';
+  if (score < 40) level = 'red';
+
+  const text =
+    `Condiciones actuales: ${sat.temperature}°C, ` +
+    `humedad ${sat.humidity}%, suelo ${sat.soilMoisture}%. ` +
+    `Rango óptimo para ${crop.name}: ${minT}–${maxT}°C.`;
+
+  return { score: Math.round(score), level, text };
+}
+
+// 4) Insert en recommendations: tipa el retorno
+export async function createRecommendation(row: {
   userId: string | null;
   anonymousId: string | null;
   cropTypeId: string;
@@ -91,49 +73,65 @@ export async function createRecommendation(params: {
   satelliteData: SatelliteData;
   deviceInfo: string;
 }): Promise<Recommendation> {
+  const insertRow = {
+    user_id: row.userId,
+    anonymous_id: row.anonymousId,
+    crop_type_id: row.cropTypeId,
+    latitude: row.latitude,
+    longitude: row.longitude,
+    location_name: row.locationName,
+    feasibility_score: row.feasibilityScore,
+    feasibility_level: row.feasibilityLevel,
+    recommendation_text: row.recommendationText,
+    temperature: row.satelliteData.temperature,
+    soil_moisture: row.satelliteData.soilMoisture,
+    precipitation: row.satelliteData.precipitation ?? null,
+    device_info: row.deviceInfo,
+  };
+
   const { data, error } = await supabase
     .from('recommendations')
-    .insert({
-      user_id: params.userId,
-      anonymous_id: params.anonymousId,
-      crop_type_id: params.cropTypeId,
-      latitude: params.latitude,
-      longitude: params.longitude,
-      location_name: params.locationName,
-      feasibility_score: params.feasibilityScore,
-      feasibility_level: params.feasibilityLevel,
-      recommendation_text: params.recommendationText,
-      soil_moisture: params.satelliteData.soil_moisture,
-      temperature: params.satelliteData.temperature,
-      precipitation: params.satelliteData.precipitation,
-      device_info: params.deviceInfo,
-    })
-    .select()
+    .insert(insertRow)
+    .select('*')
     .single();
 
   if (error) throw error;
-  return data;
+  return data as Recommendation;
 }
 
-export async function getRecommendations(
-  userId: string | null,
-  anonymousId: string | null
-): Promise<Recommendation[]> {
-  let query = supabase
-    .from('recommendations')
-    .select('*, crop_types(*)')
-    .order('created_at', { ascending: false });
+// 5) Clima para el mensajito "tipo Google"
+export async function getRecommendationWithWeather(city: string, region: string, country: string) {
+  const weather = await getCachedWeather(city, region, country);
+  const weatherMsg = formatWeatherMessage(city, region, weather);
+  return { weather, weatherMsg };
+}
 
-  if (userId) {
-    query = query.eq('user_id', userId);
-  } else if (anonymousId) {
-    query = query.eq('anonymous_id', anonymousId);
-  } else {
+
+export async function getRecommendations(userId: string | null, anonymousId: string | null) {
+  try {
+    const query = supabase
+      .from('recommendations')
+      .select(`
+        *,
+        crop_types ( id, name )
+      `)
+      .order('created_at', { ascending: false });
+
+    if (userId) {
+      query.eq('user_id', userId);
+    } else if (anonymousId) {
+      query.eq('anonymous_id', anonymousId);
+    } else {
+      // No hay identificador, devuelve vacío
+      return [];
+    }
+
+    const { data, error } = await query;
+
+    if (error) throw error;
+    return data || [];
+  } catch (error) {
+    console.error('Error fetching recommendations:', error);
     return [];
   }
-
-  const { data, error } = await query;
-
-  if (error) throw error;
-  return data || [];
 }

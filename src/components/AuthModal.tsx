@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { X } from 'lucide-react';
-import { signIn, signUp } from '../lib/auth';
+import { signIn, signUp, getSession } from '../lib/auth';
 
 interface AuthModalProps {
   isOpen: boolean;
@@ -26,9 +26,16 @@ export default function AuthModal({ isOpen, onClose, onSuccess }: AuthModalProps
     try {
       if (mode === 'register') {
         await signUp(email, password, fullName);
+
+        // si el proyecto no deja sesión inmediata, haz login directo
+        const session = await getSession();
+        if (!session) {
+          await signIn(email, password);
+        }
       } else {
         await signIn(email, password);
       }
+
       onSuccess();
       onClose();
     } catch (err: any) {
@@ -36,7 +43,7 @@ export default function AuthModal({ isOpen, onClose, onSuccess }: AuthModalProps
     } finally {
       setLoading(false);
     }
-  };
+  }; // ⬅️ importante: cerrar la función
 
   return (
     <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4">
